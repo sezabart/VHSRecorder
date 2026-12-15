@@ -1,0 +1,4 @@
+# Rockchip encoder, 2D and buffer devices, usable by the video group
+KERNEL=="mpp_service", GROUP="video", MODE="0660"
+KERNEL=="rga", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"

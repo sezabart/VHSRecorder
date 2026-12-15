@@ -1,0 +1,5 @@
+__pycache__/
+*.mkv
+/device/vhsgrab
+/device/edid.bin
+/.claude/

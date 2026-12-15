@@ -1,0 +1,177 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * Geekworm C792 (TC358743) HDMI capture on the Radxa Zero 3E CSI port, plus
+ * its I2S audio on I2S3_M0 (pin 12 SCLK, pin 35 LRCK, pin 38 SDI).
+ * Video path: tc358743 -> csi2_dphy0 -> mipi_csi2 -> rkcif_mipi_lvds (no ISP).
+ * The TC358743 is the I2S clock master.
+ */
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			tc358743_refclk: tc358743-refclk {
+				compatible = "fixed-clock";
+				clock-frequency = <27000000>;
+				clock-output-names = "tc358743_refclk";
+				#clock-cells = <0>;
+			};
+
+			camera_pwdn_gpio: camera-pwdn-gpio {
+				compatible = "regulator-fixed";
+				regulator-name = "camera_pwdn_gpio";
+				regulator-always-on;
+				regulator-boot-on;
+				enable-active-high;
+				gpio = <&gpio3 22 0>;
+			};
+
+			hdmiin_codec: hdmiin-codec {
+				compatible = "rockchip,dummy-codec";
+				#sound-dai-cells = <0>;
+			};
+
+			hdmiin-sound {
+				compatible = "simple-audio-card";
+				simple-audio-card,name = "hdmiin";
+				simple-audio-card,format = "i2s";
+				simple-audio-card,bitclock-master = <&hdmiin_master>;
+				simple-audio-card,frame-master = <&hdmiin_master>;
+				simple-audio-card,cpu {
+					sound-dai = <&i2s3_2ch>;
+				};
+				hdmiin_master: simple-audio-card,codec {
+					sound-dai = <&hdmiin_codec>;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&i2c2>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c2m1_xfer>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			tc358743@f {
+				compatible = "toshiba,tc358743";
+				reg = <0x0f>;
+				clocks = <&tc358743_refclk>;
+				clock-names = "refclk";
+				rockchip,camera-module-index = <0>;
+				rockchip,camera-module-facing = "back";
+				rockchip,camera-module-name = "c792";
+				rockchip,camera-module-lens-name = "hdmi";
+
+				port {
+					hdmiin_out: endpoint {
+						remote-endpoint = <&dphy0_in>;
+						data-lanes = <1 2 3 4>;
+						clock-noncontinuous;
+						/*
+						 * 621 Mbps/lane. The vendor driver always reports
+						 * 310 MHz, from which the D-PHY picks its 600-699 Mbps
+						 * settle time; the usual 594 Mbps gives ECC errors.
+						 */
+						link-frequencies = /bits/ 64 <310500000>;
+					};
+				};
+			};
+		};
+	};
+
+	fragment@2 { target = <&csi2_dphy_hw>; __overlay__ { status = "okay"; }; };
+
+	fragment@3 {
+		target = <&csi2_dphy0>;
+		__overlay__ {
+			status = "okay";
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					dphy0_in: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&hdmiin_out>;
+						data-lanes = <1 2 3 4>;
+					};
+				};
+				port@1 {
+					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					dphy0_out: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&csi2_in>;
+						data-lanes = <1 2 3 4>;
+					};
+				};
+			};
+		};
+	};
+
+	fragment@4 {
+		target = <&mipi_csi2>;
+		__overlay__ {
+			status = "okay";
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					csi2_in: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&dphy0_out>;
+						data-lanes = <1 2 3 4>;
+					};
+				};
+				port@1 {
+					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					csi2_out: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&cif_in>;
+						data-lanes = <1 2 3 4>;
+					};
+				};
+			};
+		};
+	};
+
+	fragment@5 {
+		target = <&rkcif_mipi_lvds>;
+		__overlay__ {
+			status = "okay";
+			port {
+				cif_in: endpoint {
+					remote-endpoint = <&csi2_out>;
+					data-lanes = <1 2 3 4>;
+				};
+			};
+		};
+	};
+
+	fragment@6 { target = <&rkcif>; __overlay__ { status = "okay"; }; };
+	fragment@7 { target = <&rkcif_mmu>; __overlay__ { status = "okay"; }; };
+
+	fragment@8 {
+		target = <&i2s3_2ch>;
+		__overlay__ {
+			status = "okay";
+			/* capture only: leave MCLK (pin 13) and SDO (pin 40) unmuxed */
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2s3m0_sclk &i2s3m0_lrck &i2s3m0_sdi>;
+		};
+	};
+};

@@ -1,0 +1,68 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VHS Recorder</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f3f3f0,#151619);--card:light-dark(#fff,#1f2125);--line:light-dark(#d9d9d4,#34373d);--dim:light-dark(#63665f,#9ba0a8);--rec:#d63031}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1080px;margin:auto;padding:20px;display:grid;gap:16px;grid-template-columns:minmax(0,1.8fr) minmax(250px,1fr)}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr)}}
+h1{font-size:1.25rem;margin:0}h2{font-size:1rem;margin:0 0 10px}header,.wide{grid-column:1/-1}
+header{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+#state{font-weight:600;padding:3px 12px;border-radius:99px;border:1px solid var(--line)}#state.rec{background:var(--rec);color:#fff;border-color:var(--rec)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+.screen{padding:0;overflow:hidden;background:#000;aspect-ratio:16/9;display:grid;place-items:center;color:#999}.screen>*{grid-area:1/1}
+.screen img{width:100%;height:100%;object-fit:contain}
+dl{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;margin:0 0 14px}dt{color:var(--dim)}dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+meter{width:110px;vertical-align:middle}
+button{font:inherit;font-weight:600;padding:9px 16px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:inherit;cursor:pointer}
+button.go{background:var(--rec);border-color:var(--rec);color:#fff;width:100%}button:disabled{opacity:.45;cursor:default}
+label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:9px 0}input[type=number]{width:84px;font:inherit;padding:4px 6px}
+label.name{display:block}.name input{display:block;width:100%;font:inherit;padding:8px 10px;margin-top:4px}#fname{color:var(--dim);font-size:.85rem;margin:0 0 12px;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 6px;border-top:1px solid var(--line)}th{color:var(--dim);font-weight:500;border:0}.n{text-align:right;white-space:nowrap}
+#msg{color:var(--dim)}#err{color:var(--rec);margin:8px 0 0}
+</style>
+<main>
+<header><h1>VHS Recorder</h1><span id="state">Connecting…</span><span id="msg"></span></header>
+<div class="card screen"><span id="nosig">No picture</span><img id="pv" alt="Live preview" hidden></div>
+<div><section class="card"><h2>Status</h2><dl id="info"></dl><label class="name">Tape name<input id="title" maxlength="60" placeholder="e.g. Christmas 1994" autocomplete="off"></label>
+<p id="fname"></p><button id="btn" class="go" disabled>Start recording</button><p id="err" role="alert"></p></section>
+<section class="card" style="margin-top:16px"><h2>Settings</h2>
+<label>Record automatically <input type="checkbox" id="auto"></label>
+<label>Record sound <input type="checkbox" id="audio"></label>
+<label>Stop after idle (seconds) <input type="number" id="idle_timeout" min="10" max="900"></label>
+<label>Video quality (Mbit/s) <input type="number" id="bitrate" min="2" max="20"></label></section></div>
+<section class="card wide"><h2>Recordings</h2><table><thead><tr><th>File<th class="n">Size<th class="n">Finished</thead><tbody id="files"></tbody></table></section>
+</main>
+<script>
+const $=i=>document.getElementById(i),gb=b=>b>1e9?(b/1e9).toFixed(1)+" GB":Math.round(b/1e6)+" MB",
+ hms=s=>new Date(s*1e3).toISOString().slice(11,19);
+const names={playing:"Moving picture",blue:"Blue screen",black:"Black",blank:"Plain colour",snow:"Static (snow)",still:"Frozen picture","no signal":"No signal"};
+let S=null,lastFiles="";
+function row(dl,k,v){const a=document.createElement("dt"),b=document.createElement("dd");a.textContent=k;b.textContent=v;dl.append(a,b)}
+function show(s){S=s;const r=s.recording,st=$("state");
+ st.className=r&&r.confirmed?"rec":"";
+ st.textContent=r?(r.confirmed?"● Recording "+hms(r.seconds):"Checking for a tape…"):s.problem&&s.signal?"Can't record":s.settings.auto?(s.hold?"Waiting for the tape to stop":"Waiting for a tape"):"Automatic recording off";
+ $("msg").textContent=s.message;$("err").textContent=s.signal&&s.problem&&!r?"Can't record: "+s.problem:"";
+ const d=$("info");d.textContent="";row(d,"Picture",names[s.picture]||s.picture);
+ row(d,"Signal",s.signal?`${s.signal.width}×${s.signal.height}, ${s.fps.toFixed(1)} fps`:"none");
+ {const a=s.audio.db;row(d,"Sound",a==null?"none":a<-70?"silent":Math.round(a)+" dB ");
+  if(a!=null){const m=document.createElement("meter");m.min=-60;m.max=0;m.high=-3;m.value=a;d.lastChild.append(m)}}
+ if(r){row(d,"File size",gb(r.size));row(d,"Dropped frames",r.dropped);if(!r.manual&&r.idle>3)row(d,"Idle, stops in",Math.max(0,Math.ceil(s.settings.idle_timeout-r.idle))+" s")}
+ row(d,"Free space",gb(s.free)+` (about ${Math.floor(s.hours_left)} h)`);for(const[k,n]of[["cpu","CPU"],["gpu","GPU"],["encoder","Encoder"]]){const v=s.load[k];row(d,n,v==null?"n/a":Math.round(v)+"% ");
+  if(v!=null){const m=document.createElement("meter");m.max=100;m.high=85;m.value=v;d.lastChild.append(m)}}
+ if(s.temp)row(d,"Temperature",Math.round(s.temp)+" °C");
+ $("fname").textContent=r?"Saves as "+r.name:"Used for the next recording";
+ const b=$("btn");b.textContent=r?"Stop recording":"Start recording";b.disabled=!r&&(!s.signal||!!s.problem);
+ for(const k of["auto","audio","title","idle_timeout","bitrate"]){const e=$(k);if(document.activeElement!==e)e.type=="checkbox"?e.checked=s.settings[k]:e.value=s.settings[k]}
+ const key=JSON.stringify(s.files);if(key!==lastFiles){lastFiles=key;const t=$("files");t.textContent="";
+  if(!s.files.length)t.innerHTML='<tr><td colspan="3">Nothing recorded yet.';
+  for(const f of s.files){const tr=t.insertRow(),a=document.createElement("a");a.href="/files/"+encodeURIComponent(f.name);a.textContent=f.name;tr.insertCell().append(a);
+   for(const v of[gb(f.size),new Date(f.mtime*1e3).toLocaleString()]){const c=tr.insertCell();c.className="n";c.textContent=v}}}}
+async function post(u,o){const r=await fetch(u,{method:"POST",headers:{"X-VHS":"1"},body:JSON.stringify(o||{})}),j=await r.json();j.error?$("err").textContent=j.error:show(j)}
+$("btn").onclick=async e=>{e.target.disabled=true;await post(S.recording?"/api/stop":"/api/start")};
+for(const k of["auto","audio","idle_timeout","bitrate"])$(k).onchange=e=>post("/api/settings",{[k]:e.target.type=="checkbox"?e.target.checked:+e.target.value});
+let tt;$("title").oninput=e=>{clearTimeout(tt);tt=setTimeout(()=>post("/api/settings",{title:e.target.value}),500)};
+$("title").onkeydown=e=>{if(e.key=="Enter")e.target.blur()};
+(async function poll(){try{show(await(await fetch("/api/status")).json())}catch{$("state").className="";$("state").textContent="Recorder not responding"}setTimeout(poll,1000)})();
+(function frame(){const on=S&&S.signal&&!document.hidden;if(!on){if(S&&!S.signal)$("pv").hidden=true;return setTimeout(frame,500)}
+ const i=new Image;i.onload=()=>{$("pv").src=i.src;$("pv").hidden=false;setTimeout(frame,100)};i.onerror=()=>setTimeout(frame,1000);i.src="/preview.bmp?"+Date.now()})();
+</script></html>
