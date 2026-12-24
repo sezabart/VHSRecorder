@@ -18,7 +18,8 @@ button.go{background:var(--rec);border-color:var(--rec);color:#fff;width:100%}bu
 label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:9px 0}input[type=number]{width:84px;font:inherit;padding:4px 6px}
 label.name{display:block}.name input{display:block;width:100%;font:inherit;padding:8px 10px;margin-top:4px}#fname{color:var(--dim);font-size:.85rem;margin:0 0 12px;overflow-wrap:anywhere}
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 6px;border-top:1px solid var(--line)}th{color:var(--dim);font-weight:500;border:0}.n{text-align:right;white-space:nowrap}
-#trash{padding:4px 10px;font-size:.85rem}#discard{width:100%;margin-top:8px}button.del{padding:4px 10px;font-size:.85rem}
+#trash{padding:4px 10px;font-size:.85rem}#discard,#pause{width:100%;margin-top:8px}button.del{padding:4px 10px;font-size:.85rem}
+#state.paused{border-color:var(--rec);color:var(--rec)}
 th.th,td.th{width:104px;padding:5px 6px}td.th img{display:block;width:96px;height:54px;object-fit:cover;border-radius:5px;background:#000}
 .hint{color:var(--dim);font-size:.85rem;margin:-2px 0 0}dd.bad{color:var(--rec);font-weight:600}
 #msg{color:var(--dim)}#err{color:var(--rec);margin:8px 0 0}
@@ -27,7 +28,7 @@ th.th,td.th{width:104px;padding:5px 6px}td.th img{display:block;width:96px;heigh
 <header><h1>VHS Recorder</h1><span id="state">Connecting…</span><span id="msg"></span></header>
 <div class="card screen"><span id="nosig">No picture</span><img id="pv" alt="Live preview" hidden></div>
 <div><section class="card"><h2>Status</h2><dl id="info"></dl><label class="name">Tape name<input id="title" maxlength="60" placeholder="e.g. Christmas 1994" autocomplete="off"></label>
-<p id="fname"></p><button id="btn" class="go" disabled>Start recording</button><button id="discard" hidden>Discard this recording</button><p id="err" role="alert"></p></section>
+<p id="fname"></p><button id="btn" class="go" disabled>Start recording</button><button id="pause" hidden>Pause recording</button><button id="discard" hidden>Discard this recording</button><p id="err" role="alert"></p></section>
 <section class="card" style="margin-top:16px"><h2>Settings</h2>
 <label>Record automatically <input type="checkbox" id="auto"></label>
 <label>Record sound <input type="checkbox" id="audio"></label>
@@ -45,8 +46,8 @@ const names={playing:"Moving picture",blue:"Blue screen",black:"Black",blank:"Pl
 let S=null,lastFiles="";
 function row(dl,k,v){const a=document.createElement("dt"),b=document.createElement("dd");a.textContent=k;b.textContent=v;dl.append(a,b)}
 function show(s){S=s;const r=s.recording,st=$("state");
- st.className=r&&r.confirmed?"rec":"";
- st.textContent=r?(r.confirmed?"● Recording "+hms(r.seconds):"Checking for a tape…"):s.problem&&s.signal?"Can't record":s.settings.auto?(s.hold?"Waiting for the tape to stop":"Waiting for a tape"):"Automatic recording off";
+ st.className=r&&r.confirmed?(r.paused?"paused":"rec"):"";
+ st.textContent=r?(r.confirmed?"● Recording "+hms(r.seconds):"Checking for a tape…")+(r.paused?" - paused":""):s.problem&&s.signal?"Can't record":s.settings.auto?(s.hold?"Waiting for the tape to stop":"Waiting for a tape"):"Automatic recording off";
  $("msg").textContent=s.message;$("err").textContent=s.signal&&s.problem&&!r?"Can't record: "+s.problem:"";
  const d=$("info");d.textContent="";row(d,"Picture",s.rewind?"Rewinding or searching":names[s.picture]||s.picture);
  row(d,"Signal",s.signal?`${s.signal.width}×${s.signal.height}, ${s.fps.toFixed(1)} fps`+
@@ -59,7 +60,7 @@ function show(s){S=s;const r=s.recording,st=$("state");
  if(s.temp){row(d,"Temperature",Math.round(s.temp)+" °C"+(s.hot?" - too hot, frames will be lost":""));if(s.hot)d.lastChild.className="bad"}
  $("fname").textContent=r?"Saves as "+r.name:"Used for the next recording";
  const b=$("btn");b.textContent=r?"Stop recording":"Start recording";b.disabled=!r&&(!s.signal||!!s.problem);
- $("discard").hidden=!r;
+ $("discard").hidden=!r;$("pause").hidden=!r;if(r)$("pause").textContent=r.paused?"Resume recording":"Pause recording";
  for(const k of["auto","audio","title","idle_timeout","bitrate","crop"]){const e=$(k);if(document.activeElement!==e)e.type=="checkbox"?e.checked=s.settings[k]:e.value=s.settings[k]}
  const tb=$("trash");tb.hidden=!s.trash.files;tb.textContent="Empty trash ("+gb(s.trash.bytes)+")";
  const key=JSON.stringify(s.files);if(key!==lastFiles){lastFiles=key;const t=$("files");t.textContent="";
@@ -72,6 +73,7 @@ function show(s){S=s;const r=s.recording,st=$("state");
     if(confirm("Move "+f.name+" to the trash?"))post("/api/delete",{name:f.name})};tr.insertCell().append(del)}}}
 async function post(u,o){const r=await fetch(u,{method:"POST",headers:{"X-VHS":"1"},body:JSON.stringify(o||{})}),j=await r.json();j.error?$("err").textContent=j.error:show(j)}
 $("btn").onclick=async e=>{e.target.disabled=true;await post(S.recording?"/api/stop":"/api/start")};
+$("pause").onclick=async e=>{if(S.recording)await post("/api/pause",{paused:!S.recording.paused})};
 $("discard").onclick=async e=>{if(confirm("Throw away the recording in progress?"))await post("/api/discard")};
 $("trash").onclick=async e=>{if(confirm("Delete everything in the trash for good?"))await post("/api/trash")};
 for(const k of["auto","audio","idle_timeout","bitrate","crop"])$(k).onchange=e=>post("/api/settings",{[k]:e.target.type=="checkbox"?e.target.checked:+e.target.value});

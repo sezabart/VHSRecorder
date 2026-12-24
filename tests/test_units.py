@@ -60,4 +60,17 @@ class Names(unittest.TestCase):
         for bad in ("../../etc/x", 'a<b>:"c|?*', "..hid", "a\\b\nc", "x" * 500):
             t = clean_title(bad)
             self.assertFalse(set(t) & set('/\\<>:"|?*\n')); self.assertFalse(t.startswith(".")); self.assertLessEqual(len(t), 60)
+class Pause(unittest.TestCase):
+    def test_pause_only_while_recording(self):
+        import threading
+        from vhsrec import Recorder
+        r = Recorder.__new__(Recorder); r.lock = threading.RLock(); r.rec, r.told = None, []
+        r.log = lambda m: None; r.tell = r.told.append
+        self.assertEqual(r.pause(True), "not recording")
+        r.rec = {"paused": False, "ending": False}
+        self.assertIsNone(r.pause(True)); self.assertTrue(r.rec["paused"])
+        r.pause(True); self.assertEqual(r.told, ["pause"])           # asking twice changes nothing
+        r.pause(False); self.assertEqual(r.told, ["pause", "unpause"]); self.assertFalse(r.rec["paused"])
+        r.rec["ending"] = True
+        self.assertEqual(r.pause(True), "not recording")
 unittest.main()

@@ -142,6 +142,10 @@ class Audio:
                 with self.cv: pos = max(0, round((rec["first"] - min(self.offs)) * self.rate)) if self.offs else 0
                 while not rec.get("ending"):
                     with self.cv:
+                        if rec.get("paused"):                 # do not put the paused minutes into the file
+                            if self.buf: pos = max(pos, self.buf[-1][0] + len(self.buf[-1][1]) // 4)
+                            self.cv.wait(0.2)
+                            continue
                         if not self.buf or self.buf[-1][0] + len(self.buf[-1][1]) // 4 <= pos: self.cv.wait(0.5)
                         todo = [(i, d) for i, d in self.buf if i + len(d) // 4 > pos]
                     for i, d in todo:
@@ -319,12 +323,22 @@ class Recorder:
                     "-color_range", "tv", "-colorspace", "smpte170m", path]
             self.closed.clear(); self.first.clear()
             self.rec = {"name": name, "path": path, "manual": manual, "confirmed": manual, "error": None,
-                        "t0": time.monotonic(), "active": time.monotonic(), "fps": ofps, "shot": shot,
-                        "ff": subprocess.Popen(cmd)}
+                        "paused": False, "t0": time.monotonic(), "active": time.monotonic(), "fps": ofps,
+                        "shot": shot, "ff": subprocess.Popen(cmd)}
             self.rec["audio"] = bool(afifo)
             if afifo: threading.Thread(target=self.audio.feed, args=(afifo, self.rec, self.first), daemon=True).start()
             self.tell("rec " + fifo)
             if manual: self.log("Recording started by hand")
+
+    def pause(self, on=True):
+        """Leave both picture and sound out of the file until resumed; the file carries on when it is."""
+        with self.lock:
+            r = self.rec
+            if not r or r.get("ending"): return "not recording"
+            if r["paused"] != on:
+                r["paused"] = on
+                self.tell("pause" if on else "unpause")
+                self.log("Recording paused" if on else "Recording resumed")
 
     def stop(self, why, keep=True, tape_done=False):
         with self.lock:
@@ -410,6 +424,7 @@ class Recorder:
                 "hot": temp is not None and temp >= HOT_C, "load": self.load.now,
                 "audio": {"db": self.audio.db(), "rate": self.audio.rate},
                 "recording": r and {"name": final_name(r["name"], self.cfg["title"]), "seconds": now - r["t0"], "confirmed": r["confirmed"],
+                                    "paused": r["paused"],
                                     "manual": r["manual"], "idle": now - r["active"], "dropped": self.stats.get("dropped", 0),
                                     "size": os.path.getsize(r["path"]) if os.path.exists(r["path"]) else 0},
                 "free": du.free, "total": du.total, "hours_left": max(0, du.free - MIN_FREE) / (self.cfg["bitrate"] * 125000) / 3600,
@@ -482,6 +497,9 @@ class Web(BaseHTTPRequestHandler):
             try: R.set(json.loads(body))
             except (ValueError, AttributeError): err = "bad settings"
         elif self.path == "/api/discard": R.stop("discarded by hand", keep=False)
+        elif self.path == "/api/pause":
+            try: err = R.pause(bool(json.loads(body).get("paused", True)))
+            except (ValueError, AttributeError): err = "bad request"
         elif self.path == "/api/trash": R.empty_trash()
         elif self.path == "/api/delete":
             try: err = R.delete(str(json.loads(body).get("name", "")))

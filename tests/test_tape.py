@@ -5,13 +5,15 @@ GRAB = '''#!/usr/bin/env python3
 import json, os, sys, threading, time
 H = 720; pct = float(sys.argv[2]) if len(sys.argv) > 2 else 0
 rows = (int(pct * H / 100 + .5) + 1) & ~1
-fifo = None
+fifo = None; paused = False
 def cmds():
-    global fifo
+    global fifo, paused
     for l in sys.stdin:
         if l.startswith("rec "):
             fifo = open(l[4:].strip(), "wb", buffering=0); say(event="rec_first", t=time.monotonic())
         elif l.strip() == "stop" and fifo: f, fifo = fifo, None; f.close(); say(event="rec_closed")
+        elif l.strip() == "pause": paused = True
+        elif l.strip() == "unpause": paused = False
         elif l.strip() == "quit":                     # a setting changed: go away, the supervisor restarts us
             say(event="exit", reason="restart requested"); os._exit(0)
 def say(**k): print(json.dumps(k), flush=True)
@@ -26,7 +28,7 @@ while True:
     # blue, a 2 s blip, blue, then a tape from 10 s to 26 s with a 4 s blank gap, then blue for good
     playing = %(windows)s
     say(event="stats", written=0, dropped=0, **(PLAY if playing else BLUE))
-    if fifo: fifo.write(b"x" * 1000)
+    if fifo and not paused: fifo.write(b"x" * 1000)
     time.sleep(.1)
 '''
 FF = '''#!/usr/bin/env python3
@@ -92,6 +94,11 @@ class Tape(unittest.TestCase):
         time.sleep(10)
         s = self.status()
         self.assertTrue(s["recording"]["confirmed"]); self.assertEqual(s["files"], [])
+        s = self.post("/api/pause", {"paused": True})                      # pause, then carry on
+        self.assertTrue(s["recording"]["paused"]); self.assertEqual(s["message"], "Recording paused")
+        time.sleep(1)
+        s = self.post("/api/pause", {"paused": False})
+        self.assertFalse(s["recording"]["paused"]); self.assertEqual(s["message"], "Recording resumed")
         time.sleep(21)
         s = self.status()
         self.assertIsNone(s["recording"]); self.assertEqual(len(s["files"]), 1)

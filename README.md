@@ -65,6 +65,8 @@ connection that may drop: an interrupted `apt` leaves packages half installed (r
 - **Trim bottom edge** drops 0 to 15 % of the height off the bottom of the picture. Tapes carry a band of
   overscan and head-switching noise there; 5 % is usually enough. It applies from the next recording, and the
   rest of the picture keeps its shape (1280x684 still shows as 16:9).
+- **Pause recording** stops picture and sound going into the file; **Resume recording** carries on in the same
+  file, with a cut where the pause was. The button sits under Start while a recording runs.
 - Each recording gets a picture of the moment it started, shown in the list.
 - **Delete** moves a recording and its picture to `/srv/vhs/.trash`, where the share can still recover it.
   **Empty trash** on the web page is the only thing that really removes it, so the card can fill up with nice

@@ -4,7 +4,7 @@
  *   - write a half-size BMP preview to <dir>/preview.bmp
  *   - while recording, write raw frames to a FIFO read by ffmpeg
  * Usage: vhsgrab <dir> [trim_percent]   - that percentage of the height is dropped from the bottom
- * Commands on stdin:  "rec <fifo>"  "stop"  "quit"
+ * Commands on stdin:  "rec <fifo>"  "stop"  "pause"  "unpause"  "quit"
  * Exits when the HDMI signal changes, capture stalls or the supervisor asks; it restarts us.
  */
 #define _GNU_SOURCE
@@ -45,6 +45,7 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static char fifo[256];
 static int recording;                 /* 0 idle, 1 recording */
+static int paused;                    /* recording, but nothing is written */
 static long written, dropped;
 
 /* _exit: exit() would wait for the stdin lock held by the commands thread */
@@ -280,8 +281,10 @@ static void *commands(void *x)
 		pthread_mutex_lock(&mu);
 		if (!strncmp(l, "rec ", 4) && !recording) {
 			snprintf(fifo, sizeof fifo, "%.255s", l + 4);
-			written = dropped = gap = 0; recording = 1;
-		} else if (!strcmp(l, "stop")) recording = 0;
+			written = dropped = gap = 0; recording = 1; paused = 0;
+		} else if (!strcmp(l, "stop")) recording = paused = 0;
+		else if (!strcmp(l, "pause")) paused = 1, gap = 0;
+		else if (!strcmp(l, "unpause")) paused = 0, gap = 0;
 		pthread_cond_signal(&cv);
 		pthread_mutex_unlock(&mu);
 	}
@@ -364,7 +367,7 @@ int main(int argc, char **argv)
 
 		pthread_mutex_lock(&mu);
 		int give = 0;
-		if (recording) {
+		if (recording && !paused) {
 			gap += lost + 1;                            /* input frames that have gone by */
 			if (gap >= DF) {
 				int copies = gap / DF;              /* 2: a written frame's worth was missed */
