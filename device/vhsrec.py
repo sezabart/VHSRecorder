@@ -11,11 +11,14 @@ CONF = os.environ.get("VHS_CONF", "/var/lib/vhs/settings.json")
 FFMPEG = os.environ.get("VHS_FFMPEG", "/usr/lib/jellyfin-ffmpeg/ffmpeg")
 PORT = int(os.environ.get("VHS_PORT", "80"))
 PARTIAL = os.path.join(DATA, ".partial")
+TRASH = os.path.join(DATA, ".trash")
 EDID = os.path.join(HERE, "edid.bin")
 CONFIRM_S = 5            # a new recording is thrown away unless motion lasts this long
 MIN_FREE = 3 * 2**30
-DEFAULTS = {"auto": True, "idle_timeout": 45, "bitrate": 8, "audio": True, "title": ""}
-LIMITS = {"idle_timeout": (10, 900), "bitrate": (2, 20)}
+THUMB = 320              # width of the picture shown next to a recording
+REWIND_S = 60            # stop believing a rewind after this long; never lose a tape to a misreading
+DEFAULTS = {"auto": True, "idle_timeout": 45, "bitrate": 8, "audio": True, "title": "", "crop": 0}
+LIMITS = {"idle_timeout": (10, 900), "bitrate": (2, 20), "crop": (0, 15)}
 
 
 def clean_title(s):
@@ -37,22 +40,37 @@ def classify(s):
         return "black" if s["y"] < 40 else "blank"
     if s["std"] > 12 and s["diff"] / s["std"] > 0.8:      # unrelated to the frame before
         return "snow"
+    if abs(s["u"] - 128) < 10 and abs(s["v"] - 128) < 10 and s["std"] < 30 \
+            and s["diff"] < 0.6 and s["changed"] < 0.01:   # a VCR's own grey menu or stop screen
+        return "menu"
     if s["diff"] < 0.35 and s["changed"] < 0.002:
         return "still"
     return "playing"
 
 
+def band(s):
+    """A full-width stripe of noise, as a VCR makes while rewinding or searching."""
+    return s.get("rband", 0) >= 2 and s.get("rmax", 0) > 25 and s.get("rmax", 0) > 6 * s.get("rmed", 0)
+
+
 class Detector:
     """Turns samples (about 10/s) into a steady 'is a tape playing' answer."""
-    def __init__(self): self.h = collections.deque(maxlen=400)
-    def add(self, t, s): self.h.append((t, classify(s)))
-    def clear(self): self.h.clear()
+    def __init__(self):
+        self.h, self.noise = collections.deque(maxlen=400), collections.deque(maxlen=400)
+    def add(self, t, s):
+        self.h.append((t, classify(s)))
+        if band(s): self.noise.append((t, s.get("rrow", 0)))
+    def clear(self): self.h.clear(); self.noise.clear()
     def share(self, now, span):
         w = [k for t, k in self.h if t > now - span]
         return sum(k == "playing" for k in w) / len(w) if len(w) >= span * 5 else 0.0
     def label(self, now):
         w = [k for t, k in self.h if t > now - 1]
         return collections.Counter(w).most_common(1)[0][0] if w else "no signal"
+    def rewind(self, now, span=3):
+        """A tape being rewound or searched: a noise band that persists and walks down the picture."""
+        w = [r for t, r in self.noise if t > now - span]
+        return len(w) >= span * 4 and max(w) - min(w) >= 8
 
 
 class Load:
@@ -140,10 +158,11 @@ class Recorder:
         self.rec = None                   # dict while recording
         self.hold = False                 # after a manual stop, wait for the tape to stop too
         self.cool = self.last_frame = 0.0
+        self.rew, self.crop_run = 0.0, None    # last rewind seen; trim the capture program is running with
         self.rate, self.msg, self.quit = 0.0, "", False
         self.closed, self.first, self.audio = threading.Event(), threading.Event(), Audio()
         self.load = Load()
-        for d in (DATA, PARTIAL, RUN): os.makedirs(d, exist_ok=True)
+        for d in (DATA, PARTIAL, TRASH, RUN): os.makedirs(d, exist_ok=True)
         for p in glob.glob(PARTIAL + "/*.mkv"):           # left by a crash or power cut
             if os.path.getsize(p) > 10 * 2**20:
                 os.rename(p, os.path.join(DATA, final_name(os.path.basename(p), self.cfg["title"])[:-4] + "_recovered.mkv"))
@@ -151,6 +170,44 @@ class Recorder:
 
     def log(self, m):
         self.msg = m; print(m, flush=True)
+
+    # ---- the recordings on the card -------------------------------------
+    @staticmethod
+    def drop_shot(shot):
+        if shot:
+            try: os.unlink(shot)
+            except OSError: pass
+
+    def thumbnail(self, shot, jpg):
+        """Shrink the picture kept at the start of a recording, then throw the big one away."""
+        if shot:
+            try:
+                subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", shot,
+                                "-frames:v", "1", "-vf", f"scale={THUMB}:-2", "-q:v", "4", jpg],
+                               timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired): pass
+            self.drop_shot(shot)
+
+    def delete(self, name):
+        """Move a finished recording and its picture to the trash, where it can still be recovered."""
+        r = self.rec
+        if r and name == final_name(r["name"], self.cfg["title"]): return "that recording is still running"
+        if not re.fullmatch(r"[^/\\\0.][^/\\\0]*\.mkv", name) or not os.path.isfile(os.path.join(DATA, name)):
+            return "no such recording"
+        dst, n = os.path.join(TRASH, name), 2
+        while os.path.exists(dst):
+            dst = os.path.join(TRASH, f"{name[:-4]} ({n}).mkv"); n += 1
+        os.rename(os.path.join(DATA, name), dst)
+        jpg = os.path.join(DATA, name[:-4] + ".jpg")
+        if os.path.exists(jpg): os.rename(jpg, dst[:-4] + ".jpg")
+        self.log(f"Deleted {name}")
+
+    def empty_trash(self):
+        n = 0
+        for p in glob.glob(TRASH + "/*"):
+            try: os.unlink(p); n += 1
+            except OSError: pass
+        self.log(f"Emptied the trash ({n} files)")
 
     def set(self, new):
         with self.lock:
@@ -186,9 +243,9 @@ class Recorder:
         if not self.has_edid(): self.replug()             # a replug can upset the source, so only if needed
         last_plug = time.monotonic()
         while not self.quit:
-            p = subprocess.Popen([os.path.join(HERE, "vhsgrab"), RUN], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, text=True, bufsize=1)
-            self.grab = p
+            p = subprocess.Popen([os.path.join(HERE, "vhsgrab"), RUN, str(self.cfg["crop"])],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+            self.grab, self.crop_run = p, str(self.cfg["crop"])
             why = "capture program ended"
             for line in p.stdout:
                 try: e = json.loads(line)
@@ -198,15 +255,20 @@ class Recorder:
                     self.last_frame = now; self.stats = e; self.det.add(now, e)
                 elif k == "rate": self.rate = e["fps"]
                 elif k == "start":
-                    self.sig = e; self.log(f"Signal {e['width']}x{e['height']} at {e['fps']:g} fps")
+                    self.sig = e
+                    trim = "" if e.get("out_height", e["height"]) == e["height"] else \
+                        f", trimmed to {e['width']}x{e['out_height']}"
+                    self.log(f"Signal {e['width']}x{e['height']} at {e['fps']:g} fps{trim}")
                 elif k == "rec_closed": self.closed.set()
                 elif k == "rec_first" and self.rec: self.rec["first"] = e["t"]; self.first.set()
                 elif k == "rec_error" and self.rec: self.rec["error"] = "encoder stopped unexpectedly"
                 elif k == "exit": why = e["reason"]
             p.wait()
             had, self.sig, self.rate = self.sig, None, 0.0
-            self.det.clear(); self.closed.set()
-            if had: self.log("Capture restarted: " + why); last_plug = time.monotonic()
+            self.det.clear(); self.rew = 0.0; self.closed.set()
+            if had and why != "restart requested":
+                self.log("Capture restarted: " + why); last_plug = time.monotonic()
+            elif had: last_plug = time.monotonic()
             elif why not in ("no signal", "signal unstable"): self.log("Capture: " + why)
             elif time.monotonic() - last_plug > 90:
                 self.replug(); last_plug = time.monotonic()
@@ -232,8 +294,11 @@ class Recorder:
             os.mkfifo(fifo, 0o600)
             name = time.strftime("VHS_%Y-%m-%d_%H-%M-%S.mkv"); path = os.path.join(PARTIAL, name)
             s, br = self.sig, self.cfg["bitrate"]
+            shot = os.path.join(PARTIAL, name[:-4] + ".bmp")      # picture as it was when we decided
+            try: shutil.copyfile(os.path.join(RUN, "preview.bmp"), shot)
+            except OSError: shot = None
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
-                   "-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{s['width']}x{s['height']}",
+                   "-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{s['width']}x{s.get('out_height', s['height'])}",
                    "-r", f"{s['fps']:g}", "-probesize", "32", "-analyzeduration", "0", "-i", fifo]
             afifo = None
             if self.cfg["audio"] and self.audio.ok:
@@ -242,11 +307,14 @@ class Recorder:
                 os.mkfifo(afifo, 0o600)
                 cmd += ["-f", "s16le", "-ar", str(self.audio.rate), "-ch_layout", "stereo", "-probesize", "32",
                         "-analyzeduration", "0", "-i", afifo, "-c:a", "aac", "-b:a", "192k"]
+            # -aspect keeps the picture's shape after the trim: 1280x684 still shows as 16:9
             cmd += ["-c:v", "h264_rkmpp", "-rc_mode", "VBR", "-b:v", f"{br}M", "-maxrate", f"{br * 3 // 2}M",
-                    "-g", f"{s['fps'] * 2:g}", "-color_range", "tv", "-colorspace", "smpte170m", path]
+                    "-aspect", f"{s['width']}:{s['height']}", "-g", f"{s['fps'] * 2:g}",
+                    "-color_range", "tv", "-colorspace", "smpte170m", path]
             self.closed.clear(); self.first.clear()
             self.rec = {"name": name, "path": path, "manual": manual, "confirmed": manual, "error": None,
-                        "t0": time.monotonic(), "active": time.monotonic(), "fps": s["fps"], "ff": subprocess.Popen(cmd)}
+                        "t0": time.monotonic(), "active": time.monotonic(), "fps": s["fps"], "shot": shot,
+                        "ff": subprocess.Popen(cmd)}
             self.rec["audio"] = bool(afifo)
             if afifo: threading.Thread(target=self.audio.feed, args=(afifo, self.rec, self.first), daemon=True).start()
             self.tell("rec " + fifo)
@@ -263,15 +331,20 @@ class Recorder:
             try: r["ff"].wait(20); break
             except subprocess.TimeoutExpired: pass
         with self.lock:
+            jpg = None
             if os.path.exists(r["path"]):
                 if keep and os.path.getsize(r["path"]): 
                     r["name"] = final_name(r["name"], self.cfg["title"])
                     os.rename(r["path"], os.path.join(DATA, r["name"]))
+                    jpg = os.path.join(DATA, r["name"][:-4] + ".jpg")
                 else: os.unlink(r["path"])
             self.rec = None; self.cool = time.monotonic() + 2
             if keep: self.log(f"Saved {r['name']}: {why}")
+            elif why: self.log(f"Discarded recording: {why}")
             # the name belongs to one tape; keep it if only the signal or recorder was interrupted
             if keep and tape_done: self.set({"title": ""})
+        if jpg: self.thumbnail(r.get("shot"), jpg)      # outside the lock: it waits for ffmpeg
+        else: self.drop_shot(r.get("shot"))
 
     def control_loop(self):
         while not self.quit:
@@ -279,8 +352,11 @@ class Recorder:
             now, r = time.monotonic(), self.rec
             if self.hold and self.sig and self.det.share(now, 5) < 0.1 and self.det.h: self.hold = False
             if not r:
-                if self.cfg["auto"] and not self.hold and now > self.cool and self.sig \
-                        and self.det.share(now, 1) > 0.8 and not self.can_record(): self.start(False)
+                if self.grab and self.grab.poll() is None and str(self.cfg["crop"]) != self.crop_run:
+                    self.tell("quit")                 # a new trim is applied by restarting the capture
+                elif self.cfg["auto"] and not self.hold and now > self.cool and self.sig \
+                        and self.det.share(now, 1) > 0.8 and not self.rewinding(now) and not self.can_record():
+                    self.start(False)
                 continue
             if self.det.share(now, 2) > 0.4: r["active"] = now
             age = now - r["t0"]
@@ -295,18 +371,34 @@ class Recorder:
             elif not r["manual"] and now - r["active"] > self.cfg["idle_timeout"]:
                 self.stop(f"tape stopped ({self.det.label(now)})", tape_done=True)
 
+    def rewinding(self, now):
+        """Hold back an automatic start while the picture is a tape being rewound or searched.
+        After REWIND_S of unbroken noise band we assume we are wrong and record anyway, so a
+        misreading can never lose a tape - it can only put a minute of rewind at the start of a file."""
+        if self.det.rewind(now):
+            self.rew = self.rew or now
+            return now - self.rew < REWIND_S
+        self.rew = 0.0
+        return False
+
     # ---- status --------------------------------------------------------
     def status(self):
         now, r, du = time.monotonic(), self.rec, shutil.disk_usage(DATA)
-        files = []
+        files, trash = [], {"files": 0, "bytes": 0}
         for p in glob.glob(DATA + "/*.mkv"):
             try: st = os.stat(p)
             except OSError: continue
-            files.append({"name": os.path.basename(p), "size": st.st_size, "mtime": st.st_mtime})
+            files.append({"name": os.path.basename(p), "size": st.st_size, "mtime": st.st_mtime,
+                          "thumb": os.path.exists(p[:-4] + ".jpg")})
+        for p in glob.glob(TRASH + "/*"):
+            try: st = os.stat(p)
+            except OSError: continue
+            trash["files"] += 1; trash["bytes"] += st.st_size
         try:
             with open("/sys/class/thermal/thermal_zone0/temp") as f: temp = int(f.read()) / 1000
         except OSError: temp = None
         return {"signal": self.sig, "fps": self.rate, "picture": self.det.label(now) if self.sig else "no signal",
+                "rewind": bool(self.sig) and self.det.rewind(now), "trash": trash,
                 "stats": self.stats if self.sig else {}, "message": self.msg, "settings": self.cfg, "hold": self.hold,
                 "problem": self.can_record() if self.sig else None, "temp": temp, "load": self.load.now,
                 "audio": {"db": self.audio.db(), "rate": self.audio.rate},
@@ -337,6 +429,7 @@ class Web(BaseHTTPRequestHandler):
             elif p == "/preview.bmp" and self.R.sig:
                 with open(os.path.join(RUN, "preview.bmp"), "rb") as f: self.send(200, f.read(), "image/bmp")
             elif p.startswith("/files/"): self.file(unquote(p[7:]))
+            elif p.startswith("/thumbs/"): self.thumb(unquote(p[8:]))
             else: self.send(404, {"error": "not found"})
         except FileNotFoundError: self.send(404, {"error": "not found"})
         except (BrokenPipeError, ConnectionResetError): self.close_connection = True
@@ -355,6 +448,10 @@ class Web(BaseHTTPRequestHandler):
             self.end_headers(); f.seek(a); left = b - a + 1
             while left and (d := f.read(min(left, 1 << 18))): self.wfile.write(d); left -= len(d)
 
+    def thumb(self, name):
+        if not re.fullmatch(r"[^/\\\0.][^/\\\0]*\.jpg", name): return self.send(404, {"error": "not found"})
+        with open(os.path.join(DATA, name), "rb") as f: self.send(200, f.read(), "image/jpeg")
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(min(n, 4096))
@@ -365,6 +462,11 @@ class Web(BaseHTTPRequestHandler):
         elif self.path == "/api/settings":
             try: R.set(json.loads(body))
             except (ValueError, AttributeError): err = "bad settings"
+        elif self.path == "/api/discard": R.stop("discarded by hand", keep=False)
+        elif self.path == "/api/trash": R.empty_trash()
+        elif self.path == "/api/delete":
+            try: err = R.delete(str(json.loads(body).get("name", "")))
+            except (ValueError, AttributeError): err = "bad request"
         else: return self.send(404, {"error": "not found"})
         self.send(409 if err else 200, {"error": err} if err else R.status())
 

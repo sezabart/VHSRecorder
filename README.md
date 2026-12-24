@@ -5,8 +5,8 @@ tape ends (blue screen, black, frozen picture or static) it stops and saves the 
 
     VCR -> SCART -> SCART-to-HDMI converter -> Geekworm C792 -> CSI (video) + I2S (sound) -> Radxa Zero 3E
 
-- **Web page** at `http://<hostname>/`: live preview, sound level, tape name, start/stop, settings, downloads,
-  and CPU, GPU and encoder load
+- **Web page** at `http://<hostname>/`: live preview, sound level, tape name, start/stop, settings, downloads
+  with a picture of each tape, delete, and CPU, GPU and encoder load
 - **Samba share** `vhs` with the finished recordings, read-only
 - **Files**: H.264 in hardware at 8 Mbit/s, AAC stereo, MKV. About 3.6 GB per hour, plus sound
 - Uses roughly 22% CPU and 26% of the encoder at 720p50
@@ -51,11 +51,20 @@ connection that may drop: an interrupted `apt` leaves packages half installed (r
 2. Rewind, press play, walk away.
 
 - Recording starts at once, but is thrown away if the picture moves for less than about 5 seconds.
+- While the picture looks like a tape being rewound, an automatic start waits. Your rewind ends on the VCR's
+  own screen, which releases it, so the file begins at the point where you press play.
 - It stops after 45 seconds (adjustable) without a moving picture. That idle tail stays in the file.
 - After **Stop recording**, automatic recording waits until the tape itself has stopped.
 - A recording started by hand only stops by hand, on signal loss, or when the card is nearly full (3 GB left).
 - If the HDMI signal drops, the file is closed and a new one starts when the signal returns.
 - After a power cut, the unfinished file is kept as `..._recovered.mkv`.
+- **Trim bottom edge** drops 0 to 15 % of the height off the bottom of the picture. Tapes carry a band of
+  overscan and head-switching noise there; 5 % is usually enough. It applies from the next recording, and the
+  rest of the picture keeps its shape (1280x684 still shows as 16:9).
+- Each recording gets a picture of the moment it started, shown in the list.
+- **Delete** moves a recording and its picture to `/srv/vhs/.trash`, where the share can still recover it.
+  **Empty trash** on the web page is the only thing that really removes it, so the card can fill up with nice
+  mistakes. **Discard this recording** throws away the one being made.
 - Use `poweroff` before unplugging, to protect the card.
 
 ## How it works
@@ -63,14 +72,19 @@ connection that may drop: an interrupted `apt` leaves packages half installed (r
 | File | Purpose |
 |---|---|
 | `overlay/vhs-c792.dts` | Device tree overlay: bridge, CSI-2 pipeline to rkcif (no ISP), I2S3 sound card |
-| `device/vhsgrab.c` | Captures NV12, measures the picture about 10 times a second, writes the preview and feeds the encoder |
+| `device/vhsgrab.c` | Captures NV12, measures the picture about 10 times a second, trims the bottom rows if asked, writes the preview and feeds the encoder |
 | `device/vhsrec.py` | Detection, recording control, sound, web server. Standard library only |
 | `device/index.html` | The web page |
 | `device/make_edid.py` | Builds the EDID offered to the source: 720p50 preferred, 720p60, 576p, 480p |
 | `tests/` | `test_units.py` (detection rules, names) and `test_tape.py` (simulated tape, 40 s). Neither needs the hardware |
 
-**Detection** samples an 80x45 grid. In `classify()`: nearly uniform brightness means blue, black or blank;
-a picture unrelated to the one before means static; almost no change means frozen; the rest is a playing tape.
+**Detection** samples an 80x45 grid. In `classify()`: nearly uniform brightness means blue, black or blank; a
+grey screen with almost no colour and no movement is the VCR's own menu; a picture unrelated to the one before
+means static; almost no change means frozen; the rest is a playing tape. The change is also measured row by row,
+so a full-width band of noise that walks down the picture gives a tape being rewound or searched away from a
+playing one. That only ever delays an automatic start - it never stops or ends a recording, a start by hand
+ignores it, and after a minute of it we assume we are wrong and record anyway.
+
 The current verdict is shown as "Picture" on the web page, and the raw numbers are under `stats` in `/api/status`.
 
 **Sound** is captured all the time into a short buffer. Each recording starts at the sample that matches the
@@ -92,7 +106,10 @@ timestamp of its first video frame. Dropped video frames are replaced by repeats
 ## Not tested yet
 
 - Real tapes. Detection was tested with HDMI video, menus and a simulated tape; a VCR's own blue screen, static and
-  pause picture may need the limits in `classify()` adjusted.
+  pause picture may need the limits in `classify()` adjusted. The same goes for the rewind gate in `band()` and
+  the grey-menu rule: both are guesses until a real VCR has been measured.
+- Whether the Rockchip encoder honours `-aspect`, so that a trimmed picture still plays as 16:9. Check one file
+  with `ffprobe -show_streams` and look at `display_aspect_ratio`.
 - Lip sync against a real picture.
 - 1080p input.
 - The C792's HDMI output: an LG PF1000U projector got no picture from it, cause unknown.

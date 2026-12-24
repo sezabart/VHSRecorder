@@ -3,8 +3,9 @@
  *   - print picture statistics as JSON lines on stdout (about 10 per second)
  *   - write a half-size BMP preview to <dir>/preview.bmp
  *   - while recording, write raw frames to a FIFO read by ffmpeg
- * Commands on stdin:  "rec <fifo>"  "stop"
- * Exits when the HDMI signal changes or capture stalls; the supervisor restarts it.
+ * Usage: vhsgrab <dir> [trim_percent]   - that percentage of the height is dropped from the bottom
+ * Commands on stdin:  "rec <fifo>"  "stop"  "quit"
+ * Exits when the HDMI signal changes, capture stalls or the supervisor asks; it restarts us.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -31,7 +32,7 @@
 #define GX 80
 #define GY 45
 
-static int vfd = -1, sfd = -1, W, H, stride, nbuf;
+static int vfd = -1, sfd = -1, W, H, OH, CROP, stride, nbuf;   /* OH: height after the trim */
 static double fps;
 static uint8_t *buf[NBUF];
 static size_t buflen[NBUF];
@@ -122,11 +123,20 @@ static int write_all(int fd, const uint8_t *p, size_t n)
 	return 0;
 }
 
+/* Write the frame without its bottom CROP rows; both NV12 planes stay in place, so
+ * the common case is two contiguous writes and no copy at all. */
 static int write_frame(int fd, const uint8_t *p)
 {
-	if (stride == W) return write_all(fd, p, (size_t)W * H * 3 / 2);
-	for (int y = 0; y < H * 3 / 2; y++)
+	const uint8_t *c = p + (size_t)stride * H;
+	if (OH == H && stride == W) return write_all(fd, p, (size_t)W * H * 3 / 2);
+	if (stride == W) {
+		if (write_all(fd, p, (size_t)W * OH)) return -1;
+		return write_all(fd, c, (size_t)W * OH / 2);
+	}
+	for (int y = 0; y < OH; y++)
 		if (write_all(fd, p + (size_t)y * stride, W)) return -1;
+	for (int y = 0; y < OH / 2; y++)
+		if (write_all(fd, c + (size_t)y * stride, W)) return -1;
 	return 0;
 }
 
@@ -175,33 +185,52 @@ static void *writer(void *x)
 	return NULL;
 }
 
-/* Sparse grid statistics; see classify() in vhsrec.py for how they are used. */
+/* Sparse grid statistics; see classify() in vhsrec.py for how they are used.
+ * rmax/rmed/rrow/rband describe how the change is spread over the rows, which is
+ * what tells a VCR's rewind and search apart from ordinary movement. */
 static void analyse(const uint8_t *f)
 {
 	static int prev[GX * GY], have;
 	int cur[GX * GY], hy[256] = {0}, n = GX * GY;
 	double sy = 0, syy = 0, su = 0, sv = 0, diff = 0;
-	int changed = 0;
+	double rd[GY], srt[GY], rmax = 0, rmed, thr;
+	int changed = 0, rrow = 0, rband = 0;
 	const uint8_t *c = f + (size_t)stride * H;
+	int y0 = H / 20, y1 = H - H / 20;                     /* skip 5% borders */
+	if (CROP > H / 20) y1 = H - CROP;                     /* do not measure rows we trim away */
 
 	for (int j = 0, k = 0; j < GY; j++) {
-		int y = (H / 20 + j * (H * 9 / 10) / GY) & ~1;      /* skip 5% borders */
+		int y = (y0 + j * (y1 - y0) / GY) & ~1;
+		rd[j] = 0;
 		for (int i = 0; i < GX; i++, k++) {
 			int x = (W / 20 + i * (W * 9 / 10) / GX) & ~1;
 			int v = f[y * stride + x];
 			cur[k] = v; hy[v]++;
 			sy += v; syy += v * v;
 			su += c[y / 2 * stride + x]; sv += c[y / 2 * stride + x + 1];
-			if (have) { int d = abs(v - prev[k]); diff += d; changed += d > 12; }
+			if (have) { int d = abs(v - prev[k]); diff += d; rd[j] += d; changed += d > 12; }
 		}
 	}
+	for (int j = 0; j < GY; j++) {
+		rd[j] /= GX; srt[j] = rd[j];
+		if (rd[j] > rmax) rmax = rd[j], rrow = j;
+	}
+	for (int a = 1; a < GY; a++) {                         /* 45 values: insertion sort is plenty */
+		double v = srt[a];
+		int b = a;
+		for (; b && srt[b - 1] > v; b--) srt[b] = srt[b - 1];
+		srt[b] = v;
+	}
+	rmed = srt[GY / 2];
+	thr = rmed * 4 > 4 ? rmed * 4 : 4;
+	for (int j = 0; j < GY; j++) rband += rd[j] > thr;
 	int med = 0, acc = 0, flat = 0;
 	while (med < 255 && (acc += hy[med]) < n / 2) med++;
 	for (int k = 0; k < n; k++) flat += abs(cur[k] - med) <= 10;
 	printf("{\"event\":\"stats\",\"y\":%.1f,\"std\":%.2f,\"u\":%.1f,\"v\":%.1f,\"flat\":%.3f,\"diff\":%.3f,\"changed\":%.4f,"
-	       "\"written\":%ld,\"dropped\":%ld}\n",
+	       "\"rmax\":%.1f,\"rmed\":%.1f,\"rrow\":%d,\"rband\":%d,\"written\":%ld,\"dropped\":%ld}\n",
 	       sy / n, sqrt(fmax(0, syy / n - sy / n * sy / n)), su / n, sv / n, (double)flat / n,
-	       have ? diff / n : 0, have ? (double)changed / n : 0, written, dropped);
+	       have ? diff / n : 0, have ? (double)changed / n : 0, rmax, rmed, rrow, rband, written, dropped);
 	memcpy(prev, cur, sizeof prev);
 	have = 1;
 }
@@ -211,9 +240,9 @@ static uint8_t clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static void preview(const uint8_t *f, const char *dir)
 {
 	static uint8_t *out;
-	int w = W / 2 & ~3, h = H / 2, sz = 54 + w * h * 3;
+	int w = W / 2 & ~3, h = OH / 2, sz = 54 + w * h * 3;     /* the preview shows what gets saved */
 	char tmp[300], dst[300];
-	if (!out) out = malloc(sz);
+	if (!out) out = malloc(54 + (size_t)w * (H / 2) * 3);
 	memset(out, 0, 54);
 	out[0] = 'B'; out[1] = 'M'; memcpy(out + 2, &sz, 4); out[10] = 54; out[14] = 40;
 	int nh = -h; memcpy(out + 18, &w, 4); memcpy(out + 22, &nh, 4); out[26] = 1; out[28] = 24;
@@ -242,6 +271,11 @@ static void *commands(void *x)
 	(void)x;
 	while (fgets(l, sizeof l, stdin)) {
 		l[strcspn(l, "\n")] = 0;
+		if (!strcmp(l, "quit")) {                   /* a setting changed: let the supervisor restart us */
+			printf("{\"event\":\"exit\",\"reason\":\"restart requested\"}\n");
+			fflush(stdout);
+			_exit(0);
+		}
 		pthread_mutex_lock(&mu);
 		if (!strncmp(l, "rec ", 4) && !recording) {
 			snprintf(fifo, sizeof fifo, "%.255s", l + 4);
@@ -256,6 +290,7 @@ static void *commands(void *x)
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : "/run/vhs";
+	double trim = argc > 2 ? atof(argv[2]) : 0;          /* percent of the height, dropped from the bottom */
 	struct v4l2_dv_timings t, t2;
 	int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, bad = 0;
 
@@ -268,6 +303,12 @@ int main(int argc, char **argv)
 	t = t2;
 	if (ioctl(sfd, VIDIOC_SUBDEV_S_DV_TIMINGS, &t2)) die("set timings");
 	W = t.bt.width; H = t.bt.height;
+	if (!(trim > 0)) trim = 0;
+	if (trim > 15) trim = 15;
+	CROP = (int)(trim * H / 100 + 0.5);
+	CROP = (CROP + 1) & ~1;                              /* NV12 and H.264 want an even number of rows */
+	if (CROP > H / 2) CROP = H / 2 & ~1;
+	OH = H - CROP;
 	double hz = (double)t.bt.pixelclock / V4L2_DV_BT_FRAME_WIDTH(&t.bt) / V4L2_DV_BT_FRAME_HEIGHT(&t.bt);
 	fps = round(hz);
 
@@ -292,7 +333,8 @@ int main(int argc, char **argv)
 	}
 	prestream();
 	if (ioctl(vfd, VIDIOC_STREAMON, &type)) die("streamon");
-	printf("{\"event\":\"start\",\"width\":%d,\"height\":%d,\"fps\":%g,\"stride\":%d,\"buffers\":%d}\n", W, H, fps, stride, nbuf);
+	printf("{\"event\":\"start\",\"width\":%d,\"height\":%d,\"out_height\":%d,\"crop\":%d,\"fps\":%g,"
+	       "\"stride\":%d,\"buffers\":%d}\n", W, H, OH, CROP, fps, stride, nbuf);
 
 	pthread_t th;
 	pthread_create(&th, NULL, writer, NULL);
