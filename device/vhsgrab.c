@@ -33,13 +33,14 @@
 #define GY 45
 
 static int vfd = -1, sfd = -1, W, H, OH, CROP, stride, nbuf;   /* OH: height after the trim */
-static double fps;
+static int DF = 1;                    /* keep every DF-th frame: a tape is 25 or 30 fps, not 50 or 60 */
+static double fps;                    /* what comes in; fps / DF is what is written */
 static uint8_t *buf[NBUF];
 static size_t buflen[NBUF];
 
 /* frames waiting for the writer; copies > 1 fills in for dropped frames */
 static struct { int idx, copies; double t; } q[NBUF];
-static int qh, qn;
+static int qh, qn, gap;               /* gap: input frames gone by since the last one we kept */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static char fifo[256];
@@ -279,7 +280,7 @@ static void *commands(void *x)
 		pthread_mutex_lock(&mu);
 		if (!strncmp(l, "rec ", 4) && !recording) {
 			snprintf(fifo, sizeof fifo, "%.255s", l + 4);
-			written = dropped = 0; recording = 1;
+			written = dropped = gap = 0; recording = 1;
 		} else if (!strcmp(l, "stop")) recording = 0;
 		pthread_cond_signal(&cv);
 		pthread_mutex_unlock(&mu);
@@ -311,6 +312,9 @@ int main(int argc, char **argv)
 	OH = H - CROP;
 	double hz = (double)t.bt.pixelclock / V4L2_DV_BT_FRAME_WIDTH(&t.bt) / V4L2_DV_BT_FRAME_HEIGHT(&t.bt);
 	fps = round(hz);
+	/* A 50 or 60 Hz signal carries each picture of a 25 or 30 fps tape twice, and 1080p60 is more than
+	 * the encoder can swallow with a moving picture: keep every second frame. */
+	DF = fps > 40 ? 2 : 1;
 
 	if ((vfd = open("/dev/video0", O_RDWR | O_NONBLOCK)) < 0) die("open video0");
 	struct v4l2_format f = { .type = type };
@@ -334,13 +338,13 @@ int main(int argc, char **argv)
 	prestream();
 	if (ioctl(vfd, VIDIOC_STREAMON, &type)) die("streamon");
 	printf("{\"event\":\"start\",\"width\":%d,\"height\":%d,\"out_height\":%d,\"crop\":%d,\"fps\":%g,"
-	       "\"stride\":%d,\"buffers\":%d}\n", W, H, OH, CROP, fps, stride, nbuf);
+	       "\"out_fps\":%g,\"stride\":%d,\"buffers\":%d}\n", W, H, OH, CROP, fps, fps / DF, stride, nbuf);
 
 	pthread_t th;
 	pthread_create(&th, NULL, writer, NULL);
 	pthread_create(&th, NULL, commands, NULL);
 
-	int every = fps / 10 < 1 ? 1 : fps / 10, skip = 10, gap = 0;
+	int every = fps / 10 < 1 ? 1 : fps / 10, skip = 10;
 	long n = 0;
 	uint32_t seq = 0;
 	double tcheck = now(), trate = tcheck;
@@ -361,13 +365,16 @@ int main(int argc, char **argv)
 		pthread_mutex_lock(&mu);
 		int give = 0;
 		if (recording) {
-			gap += lost; dropped += lost;
-			if (qn < nbuf - 5) {
-				q[(qh + qn) % NBUF].idx = b.index; q[(qh + qn) % NBUF].copies = 1 + gap;
-				q[(qh + qn) % NBUF].t = b.timestamp.tv_sec + b.timestamp.tv_usec / 1e6;
-				qn++; gap = 0; give = 1;
-				pthread_cond_signal(&cv);
-			} else { gap++; dropped++; }
+			gap += lost + 1;                            /* input frames that have gone by */
+			if (gap >= DF) {
+				int copies = gap / DF;              /* 2: a written frame's worth was missed */
+				if (qn < nbuf - 5) {
+					q[(qh + qn) % NBUF].idx = b.index; q[(qh + qn) % NBUF].copies = copies;
+					q[(qh + qn) % NBUF].t = b.timestamp.tv_sec + b.timestamp.tv_usec / 1e6;
+					qn++; gap -= copies * DF; give = 1;
+					pthread_cond_signal(&cv);
+				} else { dropped += gap; gap = 0; }
+			}
 		} else gap = 0;
 		pthread_mutex_unlock(&mu);
 		if (!give) requeue(b.index);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """VHS recorder: supervises vhsgrab, detects a playing tape, records it, serves the web page."""
-import array, collections, glob, math, json, os, re, shutil, signal, subprocess, sys, threading, time
+import array, collections, email.utils, glob, math, json, os, re, shutil, signal, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
@@ -16,6 +16,7 @@ EDID = os.path.join(HERE, "edid.bin")
 CONFIRM_S = 5            # a new recording is thrown away unless motion lasts this long
 MIN_FREE = 3 * 2**30
 THUMB = 320              # width of the picture shown next to a recording
+HOT_C = 80               # the board throttles about here, and then frames are dropped
 REWIND_S = 60            # stop believing a rewind after this long; never lose a tape to a misreading
 DEFAULTS = {"auto": True, "idle_timeout": 45, "bitrate": 8, "audio": True, "title": "", "crop": 0}
 LIMITS = {"idle_timeout": (10, 900), "bitrate": (2, 20), "crop": (0, 15)}
@@ -40,11 +41,13 @@ def classify(s):
         return "black" if s["y"] < 40 else "blank"
     if s["std"] > 12 and s["diff"] / s["std"] > 0.8:      # unrelated to the frame before
         return "snow"
-    if abs(s["u"] - 128) < 10 and abs(s["v"] - 128) < 10 and s["std"] < 30 \
-            and s["diff"] < 0.6 and s["changed"] < 0.01:   # a VCR's own grey menu or stop screen
-        return "menu"
     if s["diff"] < 0.35 and s["changed"] < 0.002:
         return "still"
+    # A VCR's own menu or stop screen: no colour to speak of, and nothing in the picture moves - the
+    # change is only noise. Measured on a real menu: u 126, v 128, std 35 (text), diff 0.56, changed 0.000.
+    if abs(s["u"] - 128) < 10 and abs(s["v"] - 128) < 10 \
+            and s["diff"] < 1.2 and s["changed"] < 0.002:
+        return "menu"
     return "playing"
 
 
@@ -258,7 +261,9 @@ class Recorder:
                     self.sig = e
                     trim = "" if e.get("out_height", e["height"]) == e["height"] else \
                         f", trimmed to {e['width']}x{e['out_height']}"
-                    self.log(f"Signal {e['width']}x{e['height']} at {e['fps']:g} fps{trim}")
+                    rate = "" if e.get("out_fps", e["fps"]) == e["fps"] else \
+                        f", keeping {e['out_fps']:g} of them"
+                    self.log(f"Signal {e['width']}x{e['height']} at {e['fps']:g} fps{trim}{rate}")
                 elif k == "rec_closed": self.closed.set()
                 elif k == "rec_first" and self.rec: self.rec["first"] = e["t"]; self.first.set()
                 elif k == "rec_error" and self.rec: self.rec["error"] = "encoder stopped unexpectedly"
@@ -294,12 +299,13 @@ class Recorder:
             os.mkfifo(fifo, 0o600)
             name = time.strftime("VHS_%Y-%m-%d_%H-%M-%S.mkv"); path = os.path.join(PARTIAL, name)
             s, br = self.sig, self.cfg["bitrate"]
+            ofps = s.get("out_fps", s["fps"])              # frames we actually get, not the 50/60 Hz carrier
             shot = os.path.join(PARTIAL, name[:-4] + ".bmp")      # picture as it was when we decided
             try: shutil.copyfile(os.path.join(RUN, "preview.bmp"), shot)
             except OSError: shot = None
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
                    "-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{s['width']}x{s.get('out_height', s['height'])}",
-                   "-r", f"{s['fps']:g}", "-probesize", "32", "-analyzeduration", "0", "-i", fifo]
+                   "-r", f"{ofps:g}", "-probesize", "32", "-analyzeduration", "0", "-i", fifo]
             afifo = None
             if self.cfg["audio"] and self.audio.ok:
                 afifo = os.path.join(RUN, "audio.fifo")
@@ -309,11 +315,11 @@ class Recorder:
                         "-analyzeduration", "0", "-i", afifo, "-c:a", "aac", "-b:a", "192k"]
             # -aspect keeps the picture's shape after the trim: 1280x684 still shows as 16:9
             cmd += ["-c:v", "h264_rkmpp", "-rc_mode", "VBR", "-b:v", f"{br}M", "-maxrate", f"{br * 3 // 2}M",
-                    "-aspect", f"{s['width']}:{s['height']}", "-g", f"{s['fps'] * 2:g}",
+                    "-aspect", f"{s['width']}:{s['height']}", "-g", f"{ofps * 2:g}",
                     "-color_range", "tv", "-colorspace", "smpte170m", path]
             self.closed.clear(); self.first.clear()
             self.rec = {"name": name, "path": path, "manual": manual, "confirmed": manual, "error": None,
-                        "t0": time.monotonic(), "active": time.monotonic(), "fps": s["fps"], "shot": shot,
+                        "t0": time.monotonic(), "active": time.monotonic(), "fps": ofps, "shot": shot,
                         "ff": subprocess.Popen(cmd)}
             self.rec["audio"] = bool(afifo)
             if afifo: threading.Thread(target=self.audio.feed, args=(afifo, self.rec, self.first), daemon=True).start()
@@ -400,7 +406,8 @@ class Recorder:
         return {"signal": self.sig, "fps": self.rate, "picture": self.det.label(now) if self.sig else "no signal",
                 "rewind": bool(self.sig) and self.det.rewind(now), "trash": trash,
                 "stats": self.stats if self.sig else {}, "message": self.msg, "settings": self.cfg, "hold": self.hold,
-                "problem": self.can_record() if self.sig else None, "temp": temp, "load": self.load.now,
+                "problem": self.can_record() if self.sig else None, "temp": temp,
+                "hot": temp is not None and temp >= HOT_C, "load": self.load.now,
                 "audio": {"db": self.audio.db(), "rate": self.audio.rate},
                 "recording": r and {"name": final_name(r["name"], self.cfg["title"]), "seconds": now - r["t0"], "confirmed": r["confirmed"],
                                     "manual": r["manual"], "idle": now - r["active"], "dropped": self.stats.get("dropped", 0),
@@ -418,7 +425,10 @@ class Web(BaseHTTPRequestHandler):
         if not isinstance(body, bytes): body = json.dumps(body).encode()
         self.send_response(code); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store")
-        self.end_headers(); self.wfile.write(body)
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+
+    def do_HEAD(self): self.do_GET()
 
     def do_GET(self):
         p = self.path.split("?")[0]
@@ -435,17 +445,26 @@ class Web(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError): self.close_connection = True
 
     def file(self, name):
+        """Send a recording, in pieces if asked, with the validators a browser needs to resume one."""
         if not re.fullmatch(r"[^/\\\0.][^/\\\0]*\.mkv", name): return self.send(404, {"error": "not found"})
         with open(os.path.join(DATA, name), "rb") as f:
-            size = os.fstat(f.fileno()).st_size; a, b = 0, size - 1
+            st = os.fstat(f.fileno()); size = st.st_size
+            etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+            lastmod = email.utils.formatdate(st.st_mtime, usegmt=True)
+            a, b, code = 0, size - 1, 200
             m = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
-            if m: a, b = int(m[1]), min(b, int(m[2] or b))
+            # If-Range: only continue a download if the file is still the one the browser started on
+            if m and self.headers.get("If-Range", etag) in (etag, lastmod):
+                a, b, code = int(m[1]), min(b, int(m[2] or b)), 206
             if a > b: return self.send(416, {"error": "bad range"})
-            self.send_response(206 if m else 200); self.send_header("Content-Type", "video/x-matroska")
+            self.send_response(code); self.send_header("Content-Type", "video/x-matroska")
             self.send_header("Content-Length", str(b - a + 1)); self.send_header("Accept-Ranges", "bytes")
-            if m: self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+            self.send_header("ETag", etag); self.send_header("Last-Modified", lastmod)
+            if code == 206: self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
-            self.end_headers(); f.seek(a); left = b - a + 1
+            self.end_headers()
+            if self.command == "HEAD": return
+            f.seek(a); left = b - a + 1
             while left and (d := f.read(min(left, 1 << 18))): self.wfile.write(d); left -= len(d)
 
     def thumb(self, name):

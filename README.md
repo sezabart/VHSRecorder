@@ -9,6 +9,8 @@ tape ends (blue screen, black, frozen picture or static) it stops and saves the 
   with a picture of each tape, delete, and CPU, GPU and encoder load
 - **Samba share** `vhs` with the finished recordings, read-only
 - **Files**: H.264 in hardware at 8 Mbit/s, AAC stereo, MKV. About 3.6 GB per hour, plus sound
+- A 50 or 60 Hz signal is recorded at 25 or 30 fps: those frames are duplicates of the tape's own, and the
+  encoder cannot carry 1080p60 with a moving picture
 - Uses roughly 22% CPU and 26% of the encoder at 720p50
 
 Neither the web page nor the share has a password. Keep the recorder on a network you trust.
@@ -51,6 +53,8 @@ connection that may drop: an interrupted `apt` leaves packages half installed (r
 2. Rewind, press play, walk away.
 
 - Recording starts at once, but is thrown away if the picture moves for less than about 5 seconds.
+- A 50/60 Hz signal is written at half that rate (25/30 fps). Dropping the duplicates is what keeps the
+  encoder ahead of the capture; at 1080p60 it cannot keep up and a third of the frames are lost.
 - While the picture looks like a tape being rewound, an automatic start waits. Your rewind ends on the VCR's
   own screen, which releases it, so the file begins at the point where you press play.
 - It stops after 45 seconds (adjustable) without a moving picture. That idle tail stays in the file.

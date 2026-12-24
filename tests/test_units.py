@@ -7,12 +7,14 @@ class T(unittest.TestCase):
     def test_pictures(self):
         for want, x in {"playing": s(), "blue": s(y=40, std=2, u=210, v=110, flat=.99, diff=.6),
                         "black": s(y=17, std=1, flat=1, diff=.3), "snow": s(std=50, diff=55, changed=.8),
-                        "still": s(diff=.1, changed=0), "menu": s(y=60, std=8, diff=.1, changed=0)}.items():
+                        "still": s(diff=.1, changed=0),
+                        "menu": s(y=108, std=35.5, u=126, v=128, diff=.56, changed=0)}.items():   # a real menu
             self.assertEqual(classify(x), want)
     def test_grey_but_detail_is_a_picture(self):
         self.assertEqual(classify(s(y=60, std=45, diff=.1, changed=0)), "still")   # a frozen scene
         self.assertEqual(classify(s(y=60, std=8, u=160, diff=.1, changed=0)), "still")   # tinted screen
         self.assertEqual(classify(s(y=60, std=8, diff=9, changed=.2)), "playing")   # moving grey
+        self.assertEqual(classify(s(y=108, std=35, u=126, diff=.8, changed=.01)), "playing")   # menu, but lit up
     def test_scene_cut_does_not_interrupt(self):
         d = Detector()
         for i in range(50): d.add(i / 10, s(diff=60) if i % 20 == 0 else s())

@@ -1,5 +1,5 @@
 """Plays a simulated tape through the real supervisor with stand-ins for the hardware programs."""
-import json, os, subprocess, sys, tempfile, time, unittest, urllib.error, urllib.request
+import json, os, subprocess, sys, tempfile, time, unittest, urllib.error, urllib.parse, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__)); DEV = os.path.join(HERE, "..", "device")
 GRAB = '''#!/usr/bin/env python3
 import json, os, sys, threading, time
@@ -16,7 +16,7 @@ def cmds():
             say(event="exit", reason="restart requested"); os._exit(0)
 def say(**k): print(json.dumps(k), flush=True)
 threading.Thread(target=cmds, daemon=True).start()
-say(event="start", width=1280, height=H, out_height=H - rows, crop=rows, fps=50)
+say(event="start", width=1280, height=H, out_height=H - rows, crop=rows, fps=50, out_fps=25)
 open(os.path.join(sys.argv[1], "preview.bmp"), "wb").write(b"BM" + bytes(120))
 BLUE = dict(y=40, std=2, u=210, v=110, flat=.99, diff=.6, changed=0, rmax=0, rmed=0, rrow=0, rband=0)
 PLAY = dict(y=90, std=45, u=128, v=128, flat=.2, diff=5, changed=.15, rmax=9, rmed=6, rrow=20, rband=0)
@@ -100,10 +100,23 @@ class Tape(unittest.TestCase):
         self.assertIn("tape stopped (blue)", s["message"]); self.assertEqual(s["settings"]["title"], "")
         with open(f"{self.dir}/ff.log") as f: cmd = f.read()
         self.assertIn("-s 1280x684", cmd)                                   # 5% of 720 rows trimmed
-        self.assertIn("-aspect 1280:720", cmd)                              # still shown as 4:3-free 16:9
+        self.assertIn("-aspect 1280:720", cmd)                              # still shown as 16:9
+        self.assertIn("-r 25 ", cmd)                                        # 50 Hz kept as 25 fps
+        self.assertIn("-g 50 ", cmd)                                        # two seconds at that rate
         self.assertIn("scale=320:-2", cmd)                                  # the thumbnail was made
         self.assertEqual(len([n for n in os.listdir(f"{self.dir}/data") if n.endswith(".jpg")]), 1)
         self.assertFalse([n for n in os.listdir(f"{self.dir}/data/.partial") if n.endswith(".bmp")])
+
+        # a download has to be resumable: the browser asks with a range and keeps what it already has
+        size = os.path.getsize(f"{self.dir}/data/{name}")
+        with urllib.request.urlopen(urllib.request.Request(self.url("/files/" + urllib.parse.quote(name)), method="HEAD")) as r:
+            self.assertEqual(int(r.headers["Content-Length"]), size)
+            self.assertIn("ETag", r.headers); self.assertEqual(r.read(), b"")
+        q = urllib.request.Request(self.url("/files/" + urllib.parse.quote(name)))
+        q.add_header("Range", f"bytes={size - 5}-")
+        with urllib.request.urlopen(q) as r:
+            self.assertEqual(r.status, 206); self.assertEqual(r.read(), b"xxxxx")
+            self.assertEqual(r.headers["Content-Range"], f"bytes {size - 5}-{size - 1}/{size}")
 
         self.post("/api/delete", {"name": name})                            # gone from the list...
         self.assertEqual(self.status()["files"], [])

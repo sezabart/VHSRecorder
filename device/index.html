@@ -20,7 +20,7 @@ label.name{display:block}.name input{display:block;width:100%;font:inherit;paddi
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 6px;border-top:1px solid var(--line)}th{color:var(--dim);font-weight:500;border:0}.n{text-align:right;white-space:nowrap}
 #trash{padding:4px 10px;font-size:.85rem}#discard{width:100%;margin-top:8px}button.del{padding:4px 10px;font-size:.85rem}
 th.th,td.th{width:104px;padding:5px 6px}td.th img{display:block;width:96px;height:54px;object-fit:cover;border-radius:5px;background:#000}
-.hint{color:var(--dim);font-size:.85rem;margin:-2px 0 0}
+.hint{color:var(--dim);font-size:.85rem;margin:-2px 0 0}dd.bad{color:var(--rec);font-weight:600}
 #msg{color:var(--dim)}#err{color:var(--rec);margin:8px 0 0}
 </style>
 <main>
@@ -56,7 +56,7 @@ function show(s){S=s;const r=s.recording,st=$("state");
  if(r){row(d,"File size",gb(r.size));row(d,"Dropped frames",r.dropped);if(!r.manual&&r.idle>3)row(d,"Idle, stops in",Math.max(0,Math.ceil(s.settings.idle_timeout-r.idle))+" s")}
  row(d,"Free space",gb(s.free)+` (about ${Math.floor(s.hours_left)} h)`);for(const[k,n]of[["cpu","CPU"],["gpu","GPU"],["encoder","Encoder"]]){const v=s.load[k];row(d,n,v==null?"n/a":Math.round(v)+"% ");
   if(v!=null){const m=document.createElement("meter");m.max=100;m.high=85;m.value=v;d.lastChild.append(m)}}
- if(s.temp)row(d,"Temperature",Math.round(s.temp)+" °C");
+ if(s.temp){row(d,"Temperature",Math.round(s.temp)+" °C"+(s.hot?" - too hot, frames will be lost":""));if(s.hot)d.lastChild.className="bad"}
  $("fname").textContent=r?"Saves as "+r.name:"Used for the next recording";
  const b=$("btn");b.textContent=r?"Stop recording":"Start recording";b.disabled=!r&&(!s.signal||!!s.problem);
  $("discard").hidden=!r;
